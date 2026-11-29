@@ -1,0 +1,172 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>虚拟机热迁移原型 · Live Migration</title>
+<style>
+  :root {
+    --bg:#0f1419; --panel:#1a212b; --panel2:#222c38; --line:#2d3a48;
+    --text:#e6edf3; --muted:#8b98a5; --accent:#4ea1ff; --green:#3fb950;
+    --amber:#d29922; --red:#f85149; --purple:#bc8cff;
+  }
+  * { box-sizing:border-box; }
+  body { margin:0; background:var(--bg); color:var(--text);
+    font:14px/1.5 -apple-system,"PingFang SC","Microsoft YaHei",monospace; }
+  header { padding:16px 24px; border-bottom:1px solid var(--line);
+    display:flex; align-items:center; gap:16px; flex-wrap:wrap; }
+  header h1 { font-size:18px; margin:0; }
+  header .sub { color:var(--muted); font-size:12px; }
+  .wrap { padding:20px 24px; display:grid; gap:20px; }
+  .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:20px; }
+  .grid3 { display:grid; grid-template-columns:repeat(3,1fr); gap:16px; }
+  @media (max-width:1000px){ .grid2,.grid3{grid-template-columns:1fr;} }
+  .panel { background:var(--panel); border:1px solid var(--line);
+    border-radius:10px; padding:16px; }
+  .panel h2 { margin:0 0 12px; font-size:14px; color:var(--accent);
+    text-transform:uppercase; letter-spacing:.05em; }
+  table { width:100%; border-collapse:collapse; font-size:13px; }
+  th,td { text-align:left; padding:7px 8px; border-bottom:1px solid var(--line); }
+  th { color:var(--muted); font-weight:600; }
+  tr.clickable { cursor:pointer; }
+  tr.clickable:hover { background:var(--panel2); }
+  .badge { display:inline-block; padding:2px 8px; border-radius:10px;
+    font-size:11px; font-weight:700; }
+  .b-running{background:#1f3a2e;color:var(--green);}
+  .b-paused,.b-dormant{background:#3d3217;color:var(--amber);}
+  .b-stopped,.b-released{background:#2d3a48;color:var(--muted);}
+  .b-succeeded{background:#1f3a2e;color:var(--green);}
+  .b-failed,.b-aborted{background:#3d1d1c;color:var(--red);}
+  .bar { height:8px; background:var(--panel2); border-radius:4px; overflow:hidden; }
+  .bar > i { display:block; height:100%; background:var(--accent); }
+  .bar.warn > i { background:var(--amber); }
+  .bar.over > i { background:var(--red); }
+  button,select { background:var(--panel2); color:var(--text);
+    border:1px solid var(--line); border-radius:6px; padding:7px 12px;
+    cursor:pointer; font-family:inherit; font-size:13px; }
+  button:hover { border-color:var(--accent); }
+  button.primary { background:var(--accent); color:#08111f; font-weight:700; }
+  .controls { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
+  input,select { background:var(--panel2); color:var(--text);
+    border:1px solid var(--line); border-radius:6px; padding:7px; }
+  .kv { display:grid; grid-template-columns:auto 1fr; gap:4px 16px; font-size:13px; }
+  .kv .k { color:var(--muted); }
+  .kv .v { text-align:right; font-variant-numeric:tabular-nums; }
+  .ok{color:var(--green);} .bad{color:var(--red);} .warn{color:var(--amber);}
+  .timeline { position:relative; padding-left:24px; }
+  .timeline::before { content:""; position:absolute; left:7px; top:4px;
+    bottom:4px; width:2px; background:var(--line); }
+  .ev { position:relative; padding:6px 0 6px 8px; font-size:13px; }
+  .ev::before { content:""; position:absolute; left:-21px; top:11px;
+    width:10px; height:10px; border-radius:50%; background:var(--accent);
+    border:2px solid var(--bg); }
+  .ev.error::before{background:var(--red);}
+  .ev.warn::before{background:var(--amber);}
+  .ev .ph { color:var(--purple); font-weight:700; margin-right:6px; }
+  .ev .t { color:var(--muted); font-size:11px; margin-right:6px; }
+  .ev .fld { color:var(--muted); font-size:12px; }
+  .round-card { background:var(--panel2); border:1px solid var(--line);
+    border-radius:8px; padding:10px 12px; margin-bottom:8px; }
+  .round-card .head { display:flex; justify-content:space-between;
+    font-weight:700; margin-bottom:6px; }
+  .muted{color:var(--muted);} .small{font-size:12px;}
+  .pill { display:inline-block; background:var(--panel2); border:1px solid var(--line);
+    border-radius:10px; padding:1px 8px; margin:2px; font-size:11px; }
+  .toast { position:fixed; right:20px; bottom:20px; background:var(--panel2);
+    border:1px solid var(--accent); border-radius:8px; padding:10px 16px;
+    font-size:13px; opacity:0; transition:opacity .3s; pointer-events:none; }
+  .toast.show{opacity:1;}
+  .replay-bar { display:flex; align-items:center; gap:10px; flex-wrap:wrap;
+    position:sticky; top:0; background:var(--panel); padding:10px;
+    border-radius:8px; z-index:5; }
+  .replay-bar input[type=range]{ flex:1; min-width:160px; }
+  code { background:var(--panel2); padding:1px 5px; border-radius:4px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>🦴 化石重建 · 虚拟机热迁移原型</h1>
+  <span class="sub">Pre-copy live migration · 自定义小型 VM · Go</span>
+  <span style="flex:1"></span>
+  <span id="eventFeed" class="sub"></span>
+</header>
+
+<div class="wrap">
+
+  <div class="grid2">
+    <div class="panel">
+      <h2>节点与内存占用</h2>
+      <div id="nodes"></div>
+    </div>
+    <div class="panel">
+      <h2>虚拟机</h2>
+      <table id="vms"><thead><tr>
+        <th>VM</th><th>节点</th><th>状态</th><th>进度</th><th>驻留内存</th><th>文件</th>
+      </tr></thead><tbody></tbody></table>
+    </div>
+  </div>
+
+  <div class="panel">
+    <h2>发起迁移 / 排队</h2>
+    <div class="controls">
+      <label>VM
+        <select id="migVM"></select>
+      </label>
+      <label>目标节点
+        <select id="migTarget"></select>
+      </label>
+      <label>故障注入
+        <select id="migCrash">
+          <option value="none">无（正常迁移）</option>
+          <option value="target:reserve-target">目标崩溃·预留阶段（自动重试）</option>
+          <option value="target:pre-copy">目标崩溃·预拷贝中（自动重试）</option>
+          <option value="target:stop-and-copy">目标崩溃·停机切换（自动重试）</option>
+          <option value="target:file-sync">目标崩溃·文件同步（自动重试）</option>
+          <option value="target:cpu-state">目标崩溃·CPU状态（自动重试）</option>
+          <option value="source:reserve-target">源崩溃·预留阶段（VM 须存活）</option>
+        </select>
+      </label>
+      <button class="primary" id="enqueueBtn">加入迁移队列</button>
+      <span class="muted small">多台排队时按预估停机时间从短到长执行</span>
+    </div>
+    <div id="queue" style="margin-top:12px"></div>
+  </div>
+
+  <div class="panel">
+    <h2>迁移历史（点击查看详情与时间线回放）</h2>
+    <table id="history"><thead><tr>
+      <th>#</th><th>VM</th><th>路径</th><th>状态</th><th>尝试</th>
+      <th>轮次</th><th>停机(ms)</th><th>冷拷贝停机(ms)</th>
+      <th>传输量</th><th>释放(µs)</th>
+    </tr></thead><tbody></tbody></table>
+  </div>
+
+  <div id="detail" class="panel" style="display:none">
+    <h2>迁移详情 · <span id="dTitle"></span>
+      <button style="float:right" onclick="closeDetail()">关闭</button></h2>
+    <div class="grid3" id="dSummary"></div>
+
+    <div class="grid2" style="margin-top:16px">
+      <div>
+        <h2>预拷贝各轮（每页 4 KiB）</h2>
+        <div id="dRounds"></div>
+      </div>
+      <div>
+        <h2>时间线回放</h2>
+        <div class="replay-bar">
+          <button id="rpPlay">▶ 播放</button>
+          <button id="rpStep">单步</button>
+          <input type="range" id="rpSlider" min="0" max="0" value="0">
+          <span id="rpPos" class="small muted"></span>
+        </div>
+        <div class="timeline" id="dEvents" style="margin-top:12px"></div>
+      </div>
+    </div>
+  </div>
+
+</div>
+<div class="toast" id="toast"></div>
+
+<script src="app.js"></script>
+</body>
+</html>
